@@ -349,7 +349,9 @@ its `Class` implementation, the inheritance, the enums in a module of the class,
   where C++ says. An override returns a `Result` because it can fail in two ways that cannot unwind through C++: its `Err`, and its panic, are kept by the
   `Frame` of the innermost call of the bindings that runs C++ on that thread (a `thread_local` that every call of a module with directors enters, as
   C# has its `CallScope`), which raises the first one when C++ returns (`Failure::raise`: an `Err`, or the panic again) and makes the overrides that run
-  after it in that call not run. There is no frame on a thread that C++ started: a failure there is dropped. Frames are not shared between crates (each has its
+  after it in that call not run (what a loop that waits for such an override gets for ever is its default result). There is no frame on a thread
+  that C++ started: a failure there is dropped. What `Held` keeps alive is the value, not the C++ object: an override that makes C++ destroy the object that
+  runs it (through an owner that C++ gave it) leaves `base.object()` and the base calls dangling, a use after free as in C++ and in the other languages. Frames are not shared between crates (each has its
   own runtime), and a module without directors has neither frames nor the public `Error::new`.
 - **Enums are newtypes** (`struct Color(pub u8)` with a constant per enumerator): a C++ enum may hold a value that
   no enumerator has, and a Rust `enum` that holds one is undefined behavior. A range enum is checked before the call.

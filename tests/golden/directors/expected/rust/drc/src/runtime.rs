@@ -514,6 +514,16 @@ impl Frame {
     }
 }
 
+impl Drop for Frame {
+    /// A failure that nobody raised (the call unwound first): a payload that panics when it is
+    /// dropped must not abort the unwinding.
+    fn drop(&mut self) {
+        if let Some(failure) = self.failure.take() {
+            contain(|| drop(failure));
+        }
+    }
+}
+
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
         INNERMOST.with(|innermost| innermost.set(self.0.previous.get()));
