@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .lower import Lowering
+
 
 class Source:
     """The lines of a Rust file, with the indentation of the blocks that are open."""
@@ -39,6 +44,31 @@ class Source:
         """A documentation comment that is plain text (what the generator says, or what the header
         says), not a declaration."""
         self.line(f"/// {_one_line(text)}")
+
+    def function(
+        self,
+        name: str,
+        lowering: Lowering,
+        description: str,
+        *,
+        visibility: str = "pub",
+    ) -> None:
+        """A function or a method: its documentation (the C++ declaration, and what the signature
+        does not say), its signature on as many lines as the limit needs, and its body."""
+        parameters = ([lowering.receiver] if lowering.receiver else []) + lowering.parameters
+        self.doc(description, *lowering.remarks)
+        keyword = "unsafe fn" if lowering.unsafe else "fn"
+        head = f"{visibility} {keyword} {name}{lowering.generics}".lstrip()
+        one = f"{head}({', '.join(parameters)}) -> {lowering.returns} {{"
+        if len(one) + 4 <= 100:
+            self.open(one.removesuffix(" {"))
+        else:
+            self.line(f"{head}(")
+            for parameter in parameters:
+                self.line(f"    {parameter},")
+            self.open(f") -> {lowering.returns}")
+        self.lines_of(lowering.body)
+        self.close()
 
     def text(self) -> str:
         return "\n".join(self.lines).rstrip("\n") + "\n"

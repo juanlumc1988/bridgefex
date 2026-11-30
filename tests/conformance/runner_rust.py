@@ -254,7 +254,10 @@ class _Program:
                 closed.add(name)
             return  # a second close does not exist in Rust: the object is gone
         if "derive" in step:
-            raise NotImplementedError("the Rust bindings do not derive classes yet")
+            raise NotImplementedError(
+                "a scenario that derives a class is played by the Python runner only: in Rust "
+                "a program implements the trait of the class (check_rust.rs of the directors case)"
+            )
         error = step.get("error")
         target = self.found[str(step["c"])]
         call = target.call

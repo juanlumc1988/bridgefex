@@ -218,6 +218,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 fn main() -> cbx::Result<()> {
 """,
+    "directors": """\
+#![allow(unused)]
+use drc::shape::*;
+use drc::{Error, ErrorKind, Owned, Result};
+use std::sync::Arc;
+
+struct Unit;
+
+impl ShapeVirtuals for Unit {
+    fn area(&self, _: &ShapeBase<'_>) -> Result<f64> {
+        Ok(1.0)
+    }
+}
+
+fn main() -> drc::Result<()> {
+""",
     "inherit": """\
 #![allow(unused)]
 use inh::shape::{Named, Shape};
@@ -478,6 +494,95 @@ REFUSED_CALLBACKS = [
 ]
 
 
+REFUSED_DIRECTORS = [
+    pytest.param(
+        "struct Nothing; impl ShapeVirtuals for Nothing {} Shape::derive_void(Nothing)?;",
+        "struct Nothing; impl ShapeVirtuals for Nothing { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(2.0) } } "
+        "Shape::derive_void(Nothing)?;",
+        "E0046",
+        id="a-pure-virtual-method-has-to-be-implemented",
+    ),
+    pytest.param(
+        "struct Local(std::rc::Rc<i32>); impl ShapeVirtuals for Local { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Local(Arc<i32>); impl ShapeVirtuals for Local { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-send-and-sync",
+    ),
+    pytest.param(
+        "struct Shared(std::cell::Cell<i32>); impl ShapeVirtuals for Shared { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Shared(std::sync::atomic::AtomicI32); impl ShapeVirtuals for Shared { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-sync-so-that-two-threads-can-run-it",
+    ),
+    pytest.param(
+        "struct Locked(std::sync::MutexGuard<'static, ()>); impl ShapeVirtuals for Locked { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Locked(std::sync::Mutex<()>); impl ShapeVirtuals for Locked { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-send-so-that-any-thread-can-drop-it",
+    ),
+    pytest.param(
+        "struct Borrow<'a>(&'a i32); impl<'a> ShapeVirtuals for Borrow<'a> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Borrow<'a>(&'a i32); impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0478",
+        id="the-trait-does-not-take-a-value-that-borrows",
+    ),
+    pytest.param(
+        "let number = 5; struct Borrow<'a>(&'a i32); impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } } "
+        "Shape::derive_void(Borrow(&number))?;",
+        "static NUMBER: i32 = 5; struct Borrow<'a>(&'a i32); "
+        "impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } } "
+        "Shape::derive_void(Borrow(&NUMBER))?;",
+        "E0597",
+        id="the-value-does-not-borrow-what-it-captures",
+    ),
+    pytest.param(
+        "struct Keeps(std::sync::Mutex<Option<&'static Shape>>); "
+        "impl ShapeVirtuals for Keeps { fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "*self.0.lock().unwrap() = Some(base.object()); Ok(1.0) } }",
+        "struct Keeps(std::sync::Mutex<Option<i32>>); "
+        "impl ShapeVirtuals for Keeps { fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "*self.0.lock().unwrap() = Some(base.object().sides()?); Ok(1.0) } }",
+        "E0521",
+        id="the-object-of-an-override-lives-for-the-call",
+    ),
+    pytest.param(
+        "struct Wrong; impl ShapeVirtuals for Wrong { "
+        "fn area(&self, _: &ShapeBase<'_>) -> f64 { 1.0 } }",
+        "struct Wrong; impl ShapeVirtuals for Wrong { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0053",
+        id="an-override-returns-a-result",
+    ),
+    pytest.param(
+        "struct Round; impl CircleVirtuals for Round {} Shape::derive_void(Round)?;",
+        "Shape::derive_void(Unit)?;",
+        "E0277",
+        id="the-trait-is-the-one-of-the-class",
+    ),
+    pytest.param(
+        "struct Sends; impl ShapeVirtuals for Sends { "
+        "fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "std::thread::spawn(move || base.object().sides()).join().unwrap(); Ok(1.0) } }",
+        "struct Sends; impl ShapeVirtuals for Sends { "
+        "fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "std::thread::scope(|scope| scope.spawn(|| 1).join().unwrap()); Ok(1.0) } }",
+        "E0277",
+        id="the-object-of-an-override-stays-on-its-thread",
+    ),
+]
+
+
 def _program(case: Case, body: str) -> str:
     return PRELUDES[case.name] + "    " + body + "\n    Ok(())\n}\n"
 
@@ -512,6 +617,7 @@ def crates(
         *_for("containers", REFUSED_CONTAINERS),
         *_for("callbacks", REFUSED_CALLBACKS),
         *_for("spans", REFUSED_SPANS),
+        *_for("directors", REFUSED_DIRECTORS),
     ],
 )
 def test_the_compiler_refuses_it(
@@ -570,6 +676,429 @@ fn main() -> calc::Result<()> {
         env=runner_rust.environment(case, output, library),
         timeout=600,
     )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "round trip OK" in completed.stdout
+
+
+def test_the_names_of_a_director_do_not_clash_with_the_ones_of_the_header(
+    toolchain: Toolchain, tmp_path: Path
+) -> None:
+    """The trait and the object of the overrides get names that no class of the header has, and
+    a virtual method that is called like what the bindings add (``object``, ``derive``), like a
+    keyword (``move``) or like the locals of the generated bodies is still a method."""
+    case = adhoc_case(
+        tmp_path / "case",
+        "hos",
+        "#include <string>\nnamespace hos {\n"
+        "class Base {\npublic:\n    Base();\n    virtual ~Base();\n"
+        "    virtual int object() const;\n"
+        "    virtual int derive() const;\n"
+        "    virtual int overrides(int base, int overrides, int data, int out, int held, "
+        "int value) const;\n"
+        "    virtual int move(int type, int match) const;\n"
+        "    virtual std::string fn(const std::string& self_) const;\n"
+        "    int call_object() const;\n    int call_derive() const;\n"
+        "    int call_overrides() const;\n    int call_move() const;\n"
+        "    std::string call_fn() const;\n};\n"
+        "class BaseVirtuals { public: int x() const; };\n"
+        "class BaseBase { public: int y() const; };\n}\n",
+        "namespace hos {\n"
+        "Base::Base() {}\nBase::~Base() {}\n"
+        "int Base::object() const { return 1; }\n"
+        "int Base::derive() const { return 2; }\n"
+        "int Base::overrides(int base, int overrides, int data, int out, int held, int value) "
+        "const { return base + overrides + data + out + held + value; }\n"
+        "int Base::move(int type, int match) const { return type * 10 + match; }\n"
+        "std::string Base::fn(const std::string& self_) const { return self_; }\n"
+        "int Base::call_object() const { return object(); }\n"
+        "int Base::call_derive() const { return derive(); }\n"
+        "int Base::call_overrides() const { return overrides(1, 2, 3, 4, 5, 6); }\n"
+        "int Base::call_move() const { return move(7, 8); }\n"
+        'std::string Base::call_fn() const { return fn("x"); }\n'
+        "int BaseVirtuals::x() const { return 3; }\nint BaseBase::y() const { return 4; }\n}\n",
+        annotations='directors = ["hos_Base"]\n',
+    )
+    library, output = build(case, toolchain, tmp_path / "build")
+    program = """\
+use hos::hos::{Base, BaseBase_, BaseVirtuals_};
+
+struct Mine;
+
+impl BaseVirtuals_ for Mine {
+    fn object(&self, base: &BaseBase_<'_>) -> hos::Result<i32> {
+        Ok(base.object().call_derive()? + 10)
+    }
+
+    fn derive(&self, base: &BaseBase_<'_>) -> hos::Result<i32> {
+        Ok(base.derive()? + 20)
+    }
+
+    fn overrides(
+        &self,
+        base_: &BaseBase_<'_>,
+        base: i32,
+        overrides: i32,
+        data: i32,
+        out: i32,
+        held: i32,
+        value: i32,
+    ) -> hos::Result<i32> {
+        Ok(base_.overrides(base, overrides, data, out, held, value)? * 2)
+    }
+
+    fn move_(&self, base: &BaseBase_<'_>, r#type: i32, r#match: i32) -> hos::Result<i32> {
+        Ok(base.move_(r#match, r#type)?)
+    }
+
+    fn fn_(&self, base: &BaseBase_<'_>, self_: &str) -> hos::Result<String> {
+        Ok(format!("{}!", base.fn_(self_)?))
+    }
+}
+
+fn main() -> hos::Result<()> {
+    let base = Base::derive(Mine)?;
+    assert_eq!(base.call_object()?, 32);
+    assert_eq!(base.call_derive()?, 22);
+    assert_eq!(base.call_overrides()?, 42);
+    assert_eq!(base.call_move()?, 87);
+    assert_eq!(base.call_fn()?, "x!");
+    assert_eq!(hos::hos::BaseVirtuals::new()?.x()?, 3);
+    println!("round trip OK");
+    Ok(())
+}
+"""
+    executable = runner_rust.build_program(case, library, output, "names", program)
+    completed = subprocess.run(
+        [str(executable)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=runner_rust.environment(case, output, library),
+        timeout=600,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "round trip OK" in completed.stdout
+
+
+FAILURES_HEADER = """\
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+namespace fl {
+enum Level { Low, High };
+class Item { public: Item(); ~Item(); static int alive(); };
+class Base {
+public:
+    Base();
+    explicit Base(const char* name);
+    virtual ~Base();
+    virtual int f() const;
+    virtual int g() const;
+    virtual int h() const;
+    virtual int first(int x) const;
+    virtual int second(int x) const;
+    virtual int take(std::unique_ptr<Item> item) const;
+    virtual int text(const char* c, std::string_view v) const;
+    virtual Level level() const;
+    int call_level() const;
+    std::unique_ptr<Item> make() const;
+    int run() const;
+    int call_f() const;
+    int call_first(int x) const;
+    int call_both(int x) const;
+    int call_take() const;
+    int call_text() const;
+    static int run_static(const Base& b);
+};
+class Probe { public: explicit Probe(const Base& b); int value() const; private: int v_; };
+class Holder {
+public:
+    Holder();
+    ~Holder();
+    void put(std::unique_ptr<Base> b);
+private:
+    std::unique_ptr<Base> b_;
+};
+int run_free(const Base& b);
+}
+"""
+
+FAILURES_IMPLEMENTATION = """\
+namespace fl {
+static int g_alive = 0;
+Item::Item() { ++g_alive; }
+Item::~Item() { --g_alive; }
+int Item::alive() { return g_alive; }
+Base::Base() {}
+Base::Base(const char*) {}
+Base::~Base() {}
+int Base::f() const { return 1; }
+int Base::g() const { return h() + 100; }
+int Base::h() const { return 5; }
+int Base::first(int x) const { return x; }
+int Base::second(int x) const { return x; }
+int Base::take(std::unique_ptr<Item>) const { return 2; }
+int Base::text(const char* c, std::string_view v) const {
+    return c == nullptr && v.empty() ? 1 : 0;
+}
+std::unique_ptr<Item> Base::make() const { auto item = std::make_unique<Item>(); f(); return item; }
+int Base::run() const {
+    int value = f();
+    if (value == 0) { throw std::runtime_error("C++ says the value is 0"); }
+    return value;
+}
+Level Base::level() const { return Low; }
+int Base::call_level() const { return level(); }
+int Base::call_f() const { return f(); }
+int Base::call_first(int x) const { return first(x); }
+int Base::call_both(int x) const { int a = first(x); int b = second(x); return a + b; }
+int Base::call_take() const {
+    int a = first(1);
+    int b = take(std::make_unique<Item>());
+    return a * 10 + b;
+}
+int Base::call_text() const { return text(nullptr, std::string_view()); }
+int Base::run_static(const Base& b) { return b.f(); }
+Probe::Probe(const Base& b) : v_(b.f()) {}
+int Probe::value() const { return v_; }
+Holder::Holder() {}
+Holder::~Holder() { if (b_) { b_->f(); } }
+void Holder::put(std::unique_ptr<Base> b) { b_ = std::move(b); }
+int run_free(const Base& b) { return b.f(); }
+}
+"""
+
+FAILURES_PROGRAM = r"""
+use fl::fl::*;
+use fl::{Error, ErrorKind, Owned};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+fn fail<T>(what: &str) -> fl::Result<T> {
+    Err(Error::new(ErrorKind::InvalidArgument, what))
+}
+
+fn said<T>(result: fl::Result<T>) -> String {
+    match result {
+        Ok(_) => "ok".to_string(),
+        Err(error) => error.message().to_string(),
+    }
+}
+
+/// Counts its drops, and fails in `f`.
+struct Failing;
+
+impl Drop for Failing {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, SeqCst);
+    }
+}
+
+impl BaseVirtuals for Failing {
+    fn f(&self, _: &BaseBase<'_>) -> fl::Result<i32> {
+        fail("f failed")
+    }
+}
+
+/// Handles the failure of a base call: the implementation of g() runs h(), which fails.
+struct Handles;
+
+impl BaseVirtuals for Handles {
+    fn f(&self, base: &BaseBase<'_>) -> fl::Result<i32> {
+        match base.g() {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                assert_eq!(error.message(), "h failed");
+                Ok(-1)
+            }
+        }
+    }
+
+    fn h(&self, _: &BaseBase<'_>) -> fl::Result<i32> {
+        fail("h failed")
+    }
+}
+
+/// The first override fails, and the one that takes an object runs after it: it does not.
+struct TakesAfterAFailure;
+
+impl BaseVirtuals for TakesAfterAFailure {
+    fn first(&self, _: &BaseBase<'_>, _: i32) -> fl::Result<i32> {
+        fail("first failed")
+    }
+
+    fn take(&self, _: &BaseBase<'_>, item: Option<Owned<Item>>) -> fl::Result<i32> {
+        Ok(i32::from(item.is_some()))
+    }
+}
+
+/// An override that makes a call of its own which succeeds, and then another override fails.
+struct Nested;
+
+impl BaseVirtuals for Nested {
+    fn first(&self, base: &BaseBase<'_>, x: i32) -> fl::Result<i32> {
+        if x == 0 {
+            return Ok(0);
+        }
+        base.object().call_first(0)?;
+        Ok(1)
+    }
+
+    fn second(&self, _: &BaseBase<'_>, _: i32) -> fl::Result<i32> {
+        fail("second failed")
+    }
+}
+
+/// Runs where no call waits for it (the destructor of a `Holder`) and fails or panics.
+struct Silent(i32);
+
+impl BaseVirtuals for Silent {
+    fn f(&self, _: &BaseBase<'_>) -> fl::Result<i32> {
+        match self.0 {
+            1 => fail("silent failure"),
+            2 => panic!("silent panic"),
+            _ => Ok(5),
+        }
+    }
+}
+
+/// A value whose drop panics: C++ destroys it, and C++ cannot be unwound through.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        DROPS.fetch_add(100, SeqCst);
+        panic!("bomb");
+    }
+}
+
+impl BaseVirtuals for Bomb {}
+
+/// What C++ gives for a NULL `const char*` and an empty `std::string_view` (a NULL pointer).
+struct Texts;
+
+impl BaseVirtuals for Texts {
+    fn text(&self, _: &BaseBase<'_>, c: Option<&str>, v: &str) -> fl::Result<i32> {
+        Ok(if c.is_none() && v.is_empty() { 1 } else { 0 })
+    }
+}
+
+/// Gives a value of an enum that its C++ type cannot hold.
+struct Wrong;
+
+impl BaseVirtuals for Wrong {
+    fn level(&self, _: &BaseBase<'_>) -> fl::Result<Level> {
+        Ok(Level(7))
+    }
+}
+
+fn deep(n: u32) -> i32 {
+    let big = [n as u8; 2048];
+    if n == 0 {
+        return 0;
+    }
+    deep(n - 1) + i32::from(big[3])
+}
+
+fn main() -> fl::Result<()> {
+    // A creation that the bindings refuse (a NUL in a C string) gives nothing to C++: the value is
+    // dropped, once, and not kept by a vtable that nobody releases.
+    let refused = Base::derive_cstr(Failing, "a\0b");
+    assert_eq!(refused.err().map(|error| error.kind()), Some(ErrorKind::InvalidArgument));
+    assert_eq!(DROPS.load(SeqCst), 1, "the value of a refused creation is dropped");
+
+    let failing = Base::derive_void(Failing)?;
+    // The call makes an object, then an override fails: the object is destroyed, not lost.
+    assert_eq!(said(failing.make()), "f failed");
+    assert_eq!(Item::alive()?, 0, "the object that the failed call made is destroyed");
+    // The default result of the override makes C++ throw: the error of the override is the one.
+    assert_eq!(said(failing.run()), "f failed");
+    // Every kind of call raises it.
+    assert_eq!(said(failing.f()), "f failed");
+    assert_eq!(said(Base::run_static(&failing)), "f failed");
+    assert_eq!(said(run_free(&failing)), "f failed");
+    assert_eq!(said(unsafe { Probe::new(&failing) }), "f failed");
+
+    // A base call is a call too: an override can handle the failure of an override that it runs.
+    assert_eq!(Base::derive_void(Handles)?.call_f()?, -1);
+
+    // An object that C++ gives to an override that does not run is destroyed.
+    assert_eq!(said(Base::derive_void(TakesAfterAFailure)?.call_take()), "first failed");
+    assert_eq!(Item::alive()?, 0, "the object that C++ gave up is destroyed");
+
+    // A call that an override made and that succeeded leaves the frame of the outer call as it was.
+    assert_eq!(said(Base::derive_void(Nested)?.call_both(5)), "second failed");
+
+    // An override that runs inside a destructor, after other calls of the thread, has no call to
+    // tell: its failure is dropped, and the calls that follow are not affected.
+    let keep = Base::derive_void(Silent(0))?;
+    for mode in [1, 2, 1, 2] {
+        let mut holder = Holder::new()?;
+        holder.put(Base::derive_void(Silent(mode))?)?;
+        assert_eq!(keep.call_f()?, 5);
+        assert_eq!(deep(20), 210);
+        drop(holder);
+        assert_eq!(keep.call_f()?, 5, "the call after the destructor");
+    }
+
+    // A value whose drop panics is dropped by C++, which survives.
+    let bomb = Base::derive_void(Bomb)?;
+    drop(bomb);
+    assert_eq!(DROPS.load(SeqCst), 101, "the bomb went off, and nothing else did");
+
+    // NULL and empty texts.
+    assert_eq!(Base::derive_void(Texts)?.call_text()?, 1);
+
+    // A value that the enum of C++ cannot hold is an error of the override, not a value for C++.
+    let wrong = said(Base::derive_void(Wrong)?.call_level());
+    assert!(wrong.contains("an override returned 7"), "{wrong}");
+
+    println!("round trip OK");
+    Ok(())
+}
+"""
+
+
+@pytest.mark.parametrize("asan", [False, True], ids=["plain", "asan"])
+def test_the_failure_of_an_override_is_raised_by_every_kind_of_call_and_nothing_leaks(
+    toolchain: Toolchain, tmp_path: Path, asan: bool
+) -> None:
+    """What the order of the statements of a generated function decides (the objects that the call
+    made are adopted before the failure is raised, the failure comes before the status of C++, a
+    count of the director is given to C++ when nothing can fail any more), and what the frames of a
+    thread keep apart (every kind of call has one, a nested call restores the outer one, a
+    destructor has none)."""
+    runtime = asan_runtime(toolchain) if asan else None
+    if asan and runtime is None:
+        pytest.skip("needs GCC with AddressSanitizer on Linux")
+    case = adhoc_case(
+        tmp_path / "case",
+        "fl",
+        FAILURES_HEADER,
+        FAILURES_IMPLEMENTATION,
+        annotations='directors = ["fl_Base"]\n',
+    )
+    flags = ["-fsanitize=address", "-fno-omit-frame-pointer"] if asan else []
+    library, output = build(case, toolchain, tmp_path / "build", flags)
+    executable = runner_rust.build_program(case, library, output, "failures", FAILURES_PROGRAM)
+    environment = runner_rust.environment(case, output, library)
+    if runtime is not None:
+        environment = {
+            **environment,
+            "LD_PRELOAD": runtime,
+            "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=0",
+        }
+    completed = subprocess.run(
+        [str(executable)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+        timeout=600,
+    )
+    assert "Sanitizer" not in completed.stderr, completed.stderr
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "round trip OK" in completed.stdout
 

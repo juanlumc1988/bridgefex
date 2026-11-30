@@ -295,8 +295,8 @@ instead of to classes that check at run time. `mapping.py` maps `Ffi` and the sc
 a prefix `__` for the locals of the generated code, which no C identifier can have, and absolute paths
 (`::core::...`, `crate::...`) so that nothing a header declares shadows them), `lower.py` lowers a `CallablePlan` to a
 function (`Lowering`: its receiver, parameters, result, statements and remarks; an `unsafe fn` is a lowering that
-needs the caller to promise something) and `module.py` writes the files (`native.rs`, a file per header, a class with
-its `Class` implementation, the inheritance, the enums in a module of the class, the structs), `check.py` runs
+needs the caller to promise something) and `directors.py` the traits that Rust code implements to override virtual methods, and the functions that C++ calls for them, `module.py` writes the files (`native.rs`, a file per header, a class with
+its `Class` implementation, the inheritance, the enums in a module of the class, the structs, the trait and the `derive` functions of a director), `check.py` runs
 `cargo check` with warnings as errors in a scratch directory, and `templates/` holds the runtime (`runtime.rs`) and the
 `Cargo.toml` and `build.rs`. What Rust gives and the plan assumes the target has to provide:
 
@@ -335,6 +335,24 @@ its `Class` implementation, the inheritance, the enums in a module of the class,
   (not by a thread-local, which C++ can run a destructor after): the first one is raised again by the call when C++
   returns, the closures of that call do not run after it, and the ones that run when the call has returned find
   its scope closed and are dropped.
+- **A director is a trait.** A class that asks for a director gets `<Class>Virtuals` (`Send + Sync + 'static`, because C++ calls it from any thread
+  until it destroys the object), a method for each virtual method that Rust can override: the pure ones are required, so that a value that lacks one does not
+  compile, and the others default to the implementation of the class, which an override reaches through `base: &<Class>Base<'_>` (the director, for
+  `director_base_*`, and the object). Each director class has its own trait with all its methods (also those of its bases): a value derives from one class,
+  and `Circle::derive` takes a `CircleVirtuals`. `derive*` makes the object through `director_create_*` and gives C++ a vtable of generic functions, one for each
+  method of the trait, whose `user_data` is an `Arc` of the value (`Held`: C++ owns one count, released with the director, and a running override holds another,
+  so that an override that makes C++ destroy the object is not dropped under its feet) and of the object and the director that C++ made, which a creation
+  that failed does not have. The vtable member of a method that Rust does not override is NULL, which keeps the implementation of the class in C++ and
+  is what a method whose base call keeps a pointer (`retain`) or whose types Rust cannot show gets. A class whose methods are all of those has no
+  trait. The function that C++ calls converts the arguments (an object that C++ gives up is owned before anything can fail, so that it is destroyed also if
+  the override does not run), runs the method inside `catch_unwind` and gives C++ its result through the sink of the vtable (a string or a container) or
+  where C++ says. An override returns a `Result` because it can fail in two ways that cannot unwind through C++: its `Err`, and its panic, are kept by the
+  `Frame` of the innermost call of the bindings that runs C++ on that thread (a `thread_local` that every call of a module with directors enters, as
+  C# has its `CallScope`), which raises the first one when C++ returns (`Failure::raise`: an `Err`, or the panic again) and makes the overrides that run
+  after it in that call not run (what a loop that waits for such an override gets for ever is its default result). There is no frame on a thread
+  that C++ started: a failure there is dropped. What `Held` keeps alive is the value, not the C++ object: an override that makes C++ destroy the object that
+  runs it (through an owner that C++ gave it) leaves `base.object()` and the base calls dangling, a use after free as in C++ and in the other languages. Frames are not shared between crates (each has its
+  own runtime), and a module without directors has neither frames nor the public `Error::new`.
 - **Enums are newtypes** (`struct Color(pub u8)` with a constant per enumerator): a C++ enum may hold a value that
   no enumerator has, and a Rust `enum` that holds one is undefined behavior. A range enum is checked before the call.
 - **Errors** are `Result<T, Error>` with an `ErrorKind` (`#[non_exhaustive]`); `runtime::ensure` checks the fingerprint of
