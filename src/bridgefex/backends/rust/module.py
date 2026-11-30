@@ -22,7 +22,8 @@ from ...plan import (
     ModulePlan,
     StructPlan,
 )
-from .lower import Names, lower_callable
+from . import directors
+from .lower import Names, Sinks, lower_callable
 from .mapping import Unsupported, native_type, restype, scalar
 from .naming import identifier, snake, type_name, upper_snake
 from .source import Source
@@ -45,9 +46,11 @@ def build_names(plan: ModulePlan) -> Names:
     enum_plans: dict[str, EnumPlan] = {}
     struct_plans: dict[str, StructPlan] = {}
     errors: list[Diagnostic] = []
+    classes_by_header: dict[str, dict[str, str]] = {}
     for header in plan.headers:
         prefix = f"crate::{header_module(header)}"
         taken: dict[str, str] = {}
+        classes_by_header[header.stem] = taken
         modules: dict[str, str] = {}
 
         def claim(
@@ -101,9 +104,43 @@ def build_names(plan: ModulePlan) -> Names:
                 structs[item.c_type] = f"{prefix}::{type_name(item.model.name)}"
                 struct_plans[item.model.usr] = item
                 nested(item)
+    found: dict[str, directors.DirectorNames] = {}
+    native_types: dict[str, str] = {}
+    for header in plan.headers:
+        claimed = {name for name in classes_by_header[header.stem]}
+        for item in header.items:
+            if not isinstance(item, ClassPlan) or item.director is None:
+                continue
+            derivable = directors.build(item, claimed)
+            if derivable is None:
+                continue
+            found[item.c_type] = derivable
+            native_types[item.director.director_type] = derivable.native
+            native_types[item.director.vtable_type] = derivable.vtable
     if errors:
         raise GenerationError(errors)
-    return Names(classes, enums, structs, enum_plans, struct_plans)
+    sinks = (
+        Sinks(
+            plan.string_sink_type,
+            plan.vector_sink_type,
+            plan.string_sink_set,
+            plan.vector_sink_set,
+            plan.vector_sink_set_strings,
+        )
+        if found
+        else Sinks()
+    )
+    return Names(
+        classes,
+        enums,
+        structs,
+        enum_plans,
+        struct_plans,
+        directors=found,
+        sinks=sinks,
+        has_directors=bool(found),
+        native_types=native_types,
+    )
 
 
 # native.rs -----------------------------------------------------------------------------------
@@ -129,12 +166,26 @@ def native_source(plan: ModulePlan, names: Names, problems: list[Diagnostic]) ->
     functions: list[CFunction] = []
     for header in plan.headers:
         functions.extend(header.c_functions)
+        # What a derived class needs: the functions that make a director and run the class.
+        functions.extend(
+            function
+            for director in header.directors
+            if director.c_type in names.directors
+            for function in director.functions
+        )
     for function in functions:
         try:
             _declare(src, function, handles, enums)
         except Unsupported as error:
             problems.append(_problem(error))
     src.close()
+    if names.directors:
+        src.line()
+        directors.sink_declarations(src, names)
+        for header in plan.headers:
+            for item in header.items:
+                if isinstance(item, ClassPlan) and item.c_type in names.directors:
+                    directors.native_declarations(src, plan, item, names)
     return src.text()
 
 
@@ -201,6 +252,8 @@ def callable_name(
     suffix = snake(call.suffix) if call.suffix else ""
     if call.kind is CallableKind.CONSTRUCTOR:
         return identifier("new" + ("" if constructors == 1 else suffix))
+    if call.kind is CallableKind.DIRECTOR_CONSTRUCTOR:
+        return identifier("derive" + ("" if constructors == 1 else suffix))
     name = identifier(snake(call.name) + suffix)
     return f"{name}_" if name in reserved else name
 
@@ -210,6 +263,9 @@ def generated_names(cls: ClassPlan) -> frozenset[str]:
     a method of the header cannot have these names, or it would hide them (or be hidden)."""
     views = {view.c_type for view in cls.views}
     names: set[str] = set()
+    if cls.director is not None and directors.eligible(cls):
+        count = len(cls.director.constructors)
+        names.update(callable_name(ctor, count) for ctor in cls.director.constructors)
     for position, base in enumerate(cls.bases):
         if base.c_type not in views:
             continue
@@ -330,6 +386,46 @@ def _class(
     src.close()
     _inheritance(src, plan, cls, names)
     _nested(src, cls)
+    _director(src, plan, cls, names, taken=taken, problems=problems)
+
+
+def _director(
+    src: Source,
+    plan: ModulePlan,
+    cls: ClassPlan,
+    names: Names,
+    *,
+    taken: dict[str, str],
+    problems: list[Diagnostic],
+) -> None:
+    """What a class that Rust can derive from has besides its own functions: the trait that a
+    value implements to override its virtual methods, the object that an override runs on, and the
+    functions that make an object of the class that runs them."""
+    derivable = names.directors.get(cls.c_type)
+    if derivable is None or cls.director is None:
+        return
+    src.line()
+    directors.trait_source(src, cls, derivable, names)
+    src.line()
+    directors.base_source(src, plan, cls, derivable, names)
+    src.line()
+    src.open(f"impl {type_name(cls.model.name)}")
+    directors.vtable_source(src, cls, derivable, names)
+    count = len(cls.director.constructors)
+    for ctor in cls.director.constructors:
+        src.line()
+        _guarded(
+            problems,
+            _function,
+            src,
+            plan,
+            ctor,
+            names,
+            taken,
+            declaring=cls,
+            called=callable_name(ctor, count),
+        )
+    src.close()
 
 
 def _inheritance(src: Source, plan: ModulePlan, cls: ClassPlan, names: Names) -> None:
@@ -522,20 +618,7 @@ def _function(
         )
     taken[name] = call.function.description
     lowered = lower_callable(call, names, plan, declaring=declaring)
-    parameters = ([lowered.receiver] if lowered.receiver else []) + lowered.parameters
-    src.doc(call.function.description, *lowered.remarks)
-    keyword = "pub unsafe fn" if lowered.unsafe else "pub fn"
-    head = f"{keyword} {name}{lowered.generics}"
-    one = f"{head}({', '.join(parameters)}) -> {lowered.returns} {{"
-    if len(one) + 4 <= 100:
-        src.open(one.removesuffix(" {"))
-    else:
-        src.line(f"{head}(")
-        for parameter in parameters:
-            src.line(f"    {parameter},")
-        src.open(f") -> {lowered.returns}")
-    src.lines_of(lowered.body)
-    src.close()
+    src.function(name, lowered, call.function.description)
 
 
 __all__ = [

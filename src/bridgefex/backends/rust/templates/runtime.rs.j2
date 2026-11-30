@@ -3,10 +3,16 @@
 //! the objects that C++ makes.
 
 use ::core::ffi::CStr;
+{% if directors %}
+use ::core::cell::Cell;
+{% endif %}
 use ::core::fmt;
 use ::core::marker::PhantomData;
 use ::core::ops::{Deref, DerefMut};
 use ::core::ptr::NonNull;
+{% if directors %}
+use ::core::sync::atomic::AtomicPtr;
+{% endif %}
 use ::core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::native;
@@ -39,9 +45,16 @@ pub struct Error {
 }
 
 impl Error {
+{% if directors %}
+    /// An error that an override gives back: the call that made C++ run it returns it.
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Error {
+        Error { kind, message: message.into() }
+    }
+{% else %}
     pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Error {
         Error { kind, message: message.into() }
     }
+{% endif %}
 
     /// The failure that happened.
     pub fn kind(&self) -> ErrorKind {
@@ -450,6 +463,224 @@ pub(crate) unsafe extern "C" fn release<F>(data: *mut ::core::ffi::c_void) {
     contain(|| drop(registration));
 }
 
+{% if directors %}
+/// What went wrong in an override that C++ ran while a call of the bindings waited for it: the
+/// error that the override gave back, or the panic that it ended with (which cannot unwind
+/// through C++).
+pub(crate) enum Failure {
+    Panic(Payload),
+    Error(Error),
+}
+
+impl Failure {
+    /// The error that the call gives back. A panic is raised again here, in the call that made
+    /// C++ run the override, which is where the code that has the override can catch it.
+    pub(crate) fn raise(self) -> Error {
+        match self {
+            Failure::Panic(payload) => ::std::panic::resume_unwind(payload),
+            Failure::Error(error) => error,
+        }
+    }
+}
+
+thread_local! {
+    /// The innermost call of the bindings that is running C++ on this thread.
+    static INNERMOST: Cell<*const Frame> = const { Cell::new(::core::ptr::null()) };
+}
+
+/// A call of the bindings that runs C++ (it is on the stack of that call, and of nobody else): the
+/// first failure of an override that C++ runs on this thread meanwhile is kept here, and the call
+/// raises it when C++ returns. The overrides that run after it do not run their code: C++ gets
+/// the default result of each, as it does of a callback.
+#[allow(dead_code)]
+pub(crate) struct Frame {
+    previous: Cell<*const Frame>,
+    failed: Cell<bool>,
+    failure: Cell<Option<Failure>>,
+}
+
+/// The frame as the innermost one of the thread, until this is dropped.
+#[allow(dead_code)]
+pub(crate) struct Entered<'a>(&'a Frame);
+
+#[allow(dead_code)]
+impl Frame {
+    pub(crate) fn new() -> Frame {
+        Frame {
+            previous: Cell::new(::core::ptr::null()),
+            failed: Cell::new(false),
+            failure: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn enter(&self) -> Entered<'_> {
+        self.previous.set(INNERMOST.with(Cell::get));
+        INNERMOST.with(|innermost| innermost.set(self));
+        Entered(self)
+    }
+
+    /// C++ returned: the first failure of an override, if there was one.
+    pub(crate) fn finish(&self) -> Option<Failure> {
+        self.failure.take()
+    }
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        INNERMOST.with(|innermost| innermost.set(self.0.previous.get()));
+    }
+}
+
+/// The failure of an override goes to the innermost call of this thread, if it has none yet. A
+/// thread that is in no call (one that C++ started) has nobody to give it to: the panic hook has
+/// shown a panic, and it is dropped.
+#[allow(dead_code)]
+fn fail(frame: *const Frame, failure: Failure) {
+    if !frame.is_null() {
+        let frame = unsafe { &*frame };
+        if !frame.failed.replace(true) {
+            frame.failure.set(Some(failure));
+            return;
+        }
+    }
+    // The payload may panic when it is dropped: that is no one's either.
+    contain(|| drop(failure));
+}
+
+/// What a director holds for C++ (the `user_data` of its vtable): the value of Rust that overrides
+/// the virtual methods, and the object and the director that C++ made, once they exist. C++ owns
+/// one count of it, which `release_held` frees when the director is destroyed.
+#[allow(dead_code)]
+pub(crate) struct Held<T> {
+    value: T,
+    object: AtomicPtr<::core::ffi::c_void>,
+    director: AtomicPtr<::core::ffi::c_void>,
+}
+
+/// The director that a call of C++ is running an override of: it keeps the value alive until the
+/// call ends, whatever C++ does meanwhile (the override may make C++ destroy the object). A value
+/// that panics when it is dropped (the last owner may be this) cannot take C++ down.
+#[allow(dead_code)]
+pub(crate) struct Active<T>(Option<::std::sync::Arc<Held<T>>>);
+
+#[allow(dead_code)]
+impl<T> Held<T> {
+    pub(crate) fn new(value: T) -> ::std::sync::Arc<Held<T>> {
+        ::std::sync::Arc::new(Held {
+            value,
+            object: AtomicPtr::new(::core::ptr::null_mut()),
+            director: AtomicPtr::new(::core::ptr::null_mut()),
+        })
+    }
+
+    /// One more count of the director, as the `user_data` of a vtable that C++ holds: `release_held`
+    /// frees it.
+    pub(crate) fn share(this: &::std::sync::Arc<Held<T>>) -> *mut ::core::ffi::c_void {
+        ::std::sync::Arc::into_raw(::std::sync::Arc::clone(this)).cast_mut().cast()
+    }
+
+    /// The object and the director that C++ made. NULL is what a creation that failed has.
+    pub(crate) fn attach(
+        &self,
+        object: *mut ::core::ffi::c_void,
+        director: *mut ::core::ffi::c_void,
+    ) {
+        self.director.store(director, Ordering::Release);
+        self.object.store(object, Ordering::Release);
+    }
+
+    /// The director of a `user_data`, held until the result is dropped.
+    ///
+    /// # Safety
+    ///
+    /// `data` is the `user_data` that `share` gave, and `release_held` was not called with it (C++
+    /// calls the override with the vtable that it holds, so its count is not freed).
+    pub(crate) unsafe fn active(data: *mut ::core::ffi::c_void) -> Active<T> {
+        let pointer = data.cast_const().cast::<Held<T>>();
+        unsafe { ::std::sync::Arc::increment_strong_count(pointer) };
+        Active(Some(unsafe { ::std::sync::Arc::from_raw(pointer) }))
+    }
+}
+
+impl<T> Drop for Active<T> {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            contain(|| drop(held));
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl<T> Active<T> {
+    /// Runs an override, with the object and the director that it overrides, unless an override of
+    /// the call failed before. What it gives back is what C++ gets; a failure (an error, or a
+    /// panic) is kept for the call that waits for C++, and `None` is what C++ gets then: the
+    /// default result.
+    pub(crate) fn run<R>(
+        &self,
+        work: impl FnOnce(&T, *mut ::core::ffi::c_void, *mut ::core::ffi::c_void) -> Result<R>,
+    ) -> Option<R> {
+        let held = self.0.as_ref().expect("a director that runs is not released");
+        let frame = INNERMOST.with(Cell::get);
+        if !frame.is_null() && unsafe { &*frame }.failed.get() {
+            return None;
+        }
+        let object = held.object.load(Ordering::Acquire);
+        let director = held.director.load(Ordering::Acquire);
+        if object.is_null() || director.is_null() {
+            let error = Error::new(ErrorKind::Exception, "an override ran before its object existed");
+            fail(frame, Failure::Error(error));
+            return None;
+        }
+        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+            work(&held.value, object, director)
+        })) {
+            Ok(Ok(value)) => Some(value),
+            Ok(Err(error)) => {
+                fail(frame, Failure::Error(error));
+                None
+            }
+            Err(payload) => {
+                fail(frame, Failure::Panic(payload));
+                None
+            }
+        }
+    }
+}
+
+/// C++ destroyed the director: drops its count (the value goes when no override is running; a
+/// panic of its drop cannot go on to C++).
+///
+/// # Safety
+///
+/// `data` is the `user_data` that `Held::share` gave, and it is released once.
+#[allow(dead_code)]
+pub(crate) unsafe extern "C" fn release_held<T>(data: *mut ::core::ffi::c_void) {
+    let held = unsafe { ::std::sync::Arc::from_raw(data.cast_const().cast::<Held<T>>()) };
+    contain(|| drop(held));
+}
+
+/// The elements of an array that C++ gives to an override (a NULL pointer is the empty slice).
+///
+/// # Safety
+///
+/// `data` must be NULL or point to `size` elements that stay valid while the slice is used.
+#[allow(dead_code)]
+pub(crate) unsafe fn items<'a, T>(data: *const T, size: usize) -> &'a [T] {
+    if size == 0 || data.is_null() {
+        return &[];
+    }
+    unsafe { ::core::slice::from_raw_parts(data, size) }
+}
+
+/// The strings of an array of strings that C++ gives to an override, as UTF-8 (what is not valid
+/// is replaced by U+FFFD).
+#[allow(dead_code)]
+pub(crate) fn texts(items: &[NativeText]) -> ::std::vec::Vec<::std::string::String> {
+    items.iter().map(|text| unsafe { text.lossy() }).collect()
+}
+
+{% endif %}
 const FINGERPRINT: &str = "{{ fingerprint }}";
 
 static STATE: AtomicU8 = AtomicU8::new(0);

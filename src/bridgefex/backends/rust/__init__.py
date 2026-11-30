@@ -65,6 +65,7 @@ def render(plan: ModulePlan, fingerprint: str) -> dict[str, str]:
         "last_error": plan.last_error,
         "api_fingerprint": plan.api_fingerprint_function,
         "free": plan.free_function,
+        "directors": bool(names.directors),
     }
     renderer.put(f"{base}/Cargo.toml", "Cargo.toml.j2", **context)
     renderer.put(f"{base}/build.rs", "build.rs.j2", **context)

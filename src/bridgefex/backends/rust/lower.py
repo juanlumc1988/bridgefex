@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from ...model import (
     CallbackType,
@@ -35,10 +37,24 @@ from ...plan import (
 from .mapping import TEXT, Unsupported, function_pointer, function_types, scalar
 from .naming import LOCAL_PREFIX, parameter
 
+if TYPE_CHECKING:
+    from .directors import DirectorNames
+
 L = LOCAL_PREFIX
 
 NATIVE = "crate::native"
 RUNTIME = "crate::runtime"
+
+
+@dataclass(frozen=True, slots=True)
+class Sinks:
+    """The names that the runtime of the C layer gives the sinks of the vtables."""
+
+    string_type: str = ""
+    vector_type: str = ""
+    string_set: str = ""
+    vector_set: str = ""
+    vector_set_strings: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,11 +71,24 @@ class Names:
 
     struct_plans: Mapping[str, StructPlan] = field(default_factory=dict)
 
+    directors: Mapping[str, DirectorNames] = field(default_factory=dict)
+    """The classes that Rust can derive from, by C type (see ``directors.py``)."""
+
+    sinks: Sinks = field(default_factory=Sinks)
+
+    has_directors: bool = False
+    """The module has directors (of any language: C++ may run an override of one in any call, so
+    every call of the bindings waits for them)."""
+
+    native_types: Mapping[str, str] = field(default_factory=dict)
+    """The types that the declarations of ``native.rs`` define for the directors (the director of a
+    class and its vtable), by the C type."""
+
     @property
     def types(self) -> dict[str, str]:
         """The path of every class and struct, by the C type (what a pointer of the C API points
-        to)."""
-        return {**self.classes, **self.structs}
+        to), and the types of the directors."""
+        return {**self.classes, **self.structs, **self.native_types}
 
     @property
     def raw_enums(self) -> dict[str, str]:
@@ -256,8 +285,13 @@ class _Lowerer:
             self.arguments["self"] = "self"
             if plan.retains_this:
                 self.keeps_this()
-        elif plan.kind in (CallableKind.DIRECTOR_CONSTRUCTOR, CallableKind.DIRECTOR_BASE):
-            raise Unsupported("directors are not supported in Rust yet")
+        elif plan.kind is CallableKind.DIRECTOR_BASE:
+            # The base call of an override: a method of the object that the override gets, which
+            # holds the director.
+            lowering.receiver = "&self"
+            self.arguments["director"] = "self.director"
+        elif plan.kind is CallableKind.DIRECTOR_CONSTRUCTOR:
+            self.derive()
         for spec in plan.params:
             self.param(spec)
         returns, after = self.result()
@@ -271,11 +305,25 @@ class _Lowerer:
                 f"    ::std::panic::resume_unwind({L}panic);",
                 "}",
             ]
+        frame: list[str] = []
+        if self.names.has_directors:
+            # C++ may run an override of a director in any call: the first failure of one is
+            # raised by the call that was waiting for it (the innermost of its thread).
+            frame = [
+                f"let {L}frame = {RUNTIME}::Frame::new();",
+                f"let {L}entered = {L}frame.enter();",
+            ]
+            settle += [
+                f"if let Some({L}failure) = {L}frame.finish() {{",
+                f"    return Err({L}failure.raise());",
+                "}",
+            ]
         lowering.body = [
             *self.items,
             f"{RUNTIME}::ensure()?;",
             *self.before,
             *self.late,
+            *frame,
             *_call(f"let {L}status = ", f"{NATIVE}::{plan.function.name}", arguments),
             *self.adopted,
             *settle,
@@ -283,6 +331,35 @@ class _Lowerer:
             *after,
         ]
         return lowering
+
+    def derive(self) -> None:
+        """The function that makes an object of the class with a value of Rust that overrides its
+        virtual methods: the value is held by the director, and the vtable has its functions."""
+        assert self.declaring is not None
+        director = self.names.directors[self.declaring.c_type]
+        lowering = self.lowering
+        lowering.generics = f"<T: {director.trait}>"
+        self.taken.add("overrides")
+        lowering.parameters.append("overrides: T")
+        lowering.remarks.append(
+            "The object is a `"
+            + self.declaring.model.qualified_name
+            + "` whose virtual methods run the methods of `overrides`. C++ may call them on any "
+            "thread, and keeps `overrides` until the object is destroyed (a failure of an override "
+            "is raised by the call that made C++ run it)."
+        )
+        self.before.append(f"let {L}held = {RUNTIME}::Held::new(overrides);")
+        self.before.append(f"let mut {L}object: *mut Self = ::core::ptr::null_mut();")
+        self.before.append(
+            f"let mut {L}director: *mut {director.native} = ::core::ptr::null_mut();"
+        )
+        # C++ gets a count of the director when the call is made, and releases it also if the
+        # call fails: nothing before can fail any more.
+        self.late.append(f"let {L}vtable = Self::{L}vtable::<T>({RUNTIME}::Held::share(&{L}held));")
+        self.arguments["out_object"] = f"&mut {L}object"
+        self.arguments["out_director"] = f"&mut {L}director"
+        self.arguments["vtable"] = f"&{L}vtable"
+        self.adopted.append(f"{L}held.attach({L}object.cast(), {L}director.cast());")
 
     def exclusive(self) -> bool:
         """The result is a non-``const`` object that C++ keeps owning: a ``&mut`` that Rust may
@@ -351,10 +428,30 @@ class _Lowerer:
 
     # -- parameters -------------------------------------------------------------------------
 
+    def override_spec(self, spec: ParamSpec) -> ParamSpec:
+        """The parameter of the base call of an override, which has the types of the override (what
+        it got from C++ is what it passes on): a pointer or a text that may be NULL is an
+        ``Option``, and the C function refuses a NULL that the annotations do not allow."""
+        type_ = spec.type
+        maybe_null = (
+            isinstance(type_, ClassRef)
+            and type_.form in (ClassForm.POINTER, ClassForm.CONST_POINTER, ClassForm.UNIQUE)
+        ) or (isinstance(type_, StringType) and spec.size is None)
+        return dataclasses.replace(spec, words=spec.words | {"nullable"}) if maybe_null else spec
+
     def param(self, spec: ParamSpec) -> None:
         type_ = spec.type
         name = unique_name(parameter(spec.name), frozenset(self.taken))
         self.taken.add(name)
+        if self.plan.kind is CallableKind.DIRECTOR_BASE:
+            spec = self.override_spec(spec)
+            if isinstance(type_, StructRef) and spec.struct is not None:
+                # What C++ gave is a reference to a struct that lives for the call.
+                self.lowering.parameters.append(
+                    f"{name}: &{self.names.structs[spec.struct.c_type]}"
+                )
+                self.arguments[spec.name] = name
+                return
         if isinstance(type_, ClassRef):
             self.lowering.parameters.append(f"{name}: {self.object_type(spec, type_)}")
         else:
@@ -692,10 +789,11 @@ class _Lowerer:
     def result(self) -> tuple[str, list[str]]:
         """(the Rust result type, the statements that return it)."""
         plan = self.plan
-        if plan.kind is CallableKind.CONSTRUCTOR:
+        if plan.kind in (CallableKind.CONSTRUCTOR, CallableKind.DIRECTOR_CONSTRUCTOR):
             assert self.declaring is not None
-            self.before.append(f"let mut {L}object: *mut Self = ::core::ptr::null_mut();")
-            self.arguments["out_self"] = f"&mut {L}object"
+            if plan.kind is CallableKind.CONSTRUCTOR:
+                self.before.append(f"let mut {L}object: *mut Self = ::core::ptr::null_mut();")
+                self.arguments["out_self"] = f"&mut {L}object"
             self.adopted.append(f"let {L}owned = unsafe {{ crate::Owned::from_raw({L}object) }};")
             return (
                 "crate::Result<crate::Owned<Self>>",
