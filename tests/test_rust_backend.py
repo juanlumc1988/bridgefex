@@ -1069,3 +1069,129 @@ int twin(std::function<int()> f, std::function<int()> _f, std::function<int()> _
     assert "pub fn call(" in api
     assert "pub fn registered(" in api
     assert "pub fn twin(" in api
+
+
+def generate_directors(tmp_path: Path, code: str, annotations: str, *, verify: bool = False):  # type: ignore[no-untyped-def]
+    """The files of a crate for a header whose classes ask for directors."""
+    table = tmp_path / "ann.toml"
+    table.write_text(annotations, encoding="utf-8")
+    path = tmp_path / "api.h"
+    path.write_text(PRELUDE + code, encoding="utf-8")
+    options = bridgefex.Options(
+        "bind", std="c++17", languages=("rust",), verify=verify, annotations=(table,)
+    )
+    return bridgefex.generate([path], options).files
+
+
+DIRECTOR_CODE = """
+class Shape {
+public:
+    Shape();
+    virtual ~Shape();
+    virtual double area() const = 0;
+    virtual std::string name() const;
+    int twice() const;
+protected:
+    virtual void changed(int reason);
+};
+"""
+
+
+def test_a_class_with_a_director_has_a_trait_whose_pure_methods_are_required(
+    tmp_path: Path, cargo: None
+) -> None:
+    files = generate_directors(tmp_path, DIRECTOR_CODE, 'directors = ["bind_Shape"]\n', verify=True)
+    api = source(files)
+    # A pure virtual method has no default: a value that lacks it does not compile.
+    assert "fn area(&self, base: &ShapeBase<'_>) -> crate::Result<f64>;" in api
+    # The others run the implementation of the class unless the value implements them.
+    assert "fn name(&self, base: &ShapeBase<'_>) -> crate::Result<::std::string::String> {" in api
+    assert "        base.name()\n" in api
+    assert "fn changed(&self, base: &ShapeBase<'_>, reason: ::core::ffi::c_int)" in api
+    assert "pub trait ShapeVirtuals: ::core::marker::Send + ::core::marker::Sync + 'static" in api
+    assert (
+        "pub fn derive<T: ShapeVirtuals>(overrides: T) -> crate::Result<crate::Owned<Self>>" in api
+    )
+    # Only a method that is not pure virtual has the implementation of the class to run.
+    assert "pub fn area(&self)" in api
+    assert api.count("pub fn name(&self)") == 2  # the method of the class, and its base call
+
+
+def test_only_the_crate_that_can_derive_has_what_the_overrides_need(tmp_path: Path) -> None:
+    """The failure of an override is raised by the call that made C++ run it: every call of a
+    module with directors waits for one. A module without them has nothing of that."""
+    with_directors = generate_directors(tmp_path, DIRECTOR_CODE, 'directors = ["bind_Shape"]\n')
+    runtime = with_directors["rust/bind/src/runtime.rs"]
+    assert "pub(crate) struct Frame" in runtime
+    assert "pub fn new(kind: ErrorKind, message: impl Into<String>) -> Error" in runtime
+    assert "let __frame = crate::runtime::Frame::new();" in source(with_directors)
+    assert "let __entered = __frame.enter();" in source(with_directors)
+    assert "return Err(__failure.raise());" in source(with_directors)
+    (tmp_path / "plain").mkdir()
+    without = generate(tmp_path / "plain", DIRECTOR_CODE)
+    assert "Frame" not in without["rust/bind/src/runtime.rs"]
+    assert "pub(crate) fn new(kind: ErrorKind" in without["rust/bind/src/runtime.rs"]
+    assert "__frame" not in source(without)
+    assert "Virtuals" not in source(without)
+
+
+def test_a_virtual_method_whose_implementation_keeps_a_pointer_stays_with_the_class(
+    tmp_path: Path,
+) -> None:
+    """What an override gets lives for the call, so it cannot pass it on to an implementation that
+    keeps it (``retain``): that method is not in the trait, and C++ runs the class's own."""
+    code = """
+class Pen {
+public:
+    Pen();
+    virtual ~Pen();
+    virtual void note(const char* text);
+    virtual int count() const;
+};
+"""
+    files = generate_directors(
+        tmp_path, code, 'directors = ["bind_Pen"]\n[bind_Pen_note]\ntext = "retain"\n'
+    )
+    api = source(files)
+    assert "fn count(&self, base: &PenBase<'_>)" in api
+    assert "fn note(&self, base" not in api
+    # The member of the vtable of the method that Rust does not override is NULL.
+    assert "note: ::core::option::Option::None," in api
+
+
+def test_a_class_with_nothing_that_rust_can_override_has_no_director_in_rust(
+    tmp_path: Path,
+) -> None:
+    code = """
+class Pen {
+public:
+    Pen();
+    virtual ~Pen();
+    virtual void note(const char* text);
+};
+"""
+    files = generate_directors(
+        tmp_path, code, 'directors = ["bind_Pen"]\n[bind_Pen_note]\ntext = "retain"\n'
+    )
+    api = source(files)
+    assert "PenVirtuals" not in api
+    assert "derive" not in api
+    assert "Frame" not in files["rust/bind/src/runtime.rs"]
+
+
+def test_a_method_called_derive_does_not_hide_the_function_that_makes_a_director(
+    tmp_path: Path, cargo: None
+) -> None:
+    code = """
+class Base {
+public:
+    Base();
+    virtual ~Base();
+    virtual int derive() const;
+    virtual int object() const;
+};
+"""
+    api = source(generate_directors(tmp_path, code, 'directors = ["bind_Base"]\n', verify=True))
+    assert "pub fn derive<T: BaseVirtuals>(overrides: T)" in api
+    assert "pub fn derive_(&self)" in api
+    assert "pub fn object_(&self)" in api  # the base call: `object` is the object itself

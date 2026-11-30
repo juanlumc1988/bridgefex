@@ -218,6 +218,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 fn main() -> cbx::Result<()> {
 """,
+    "directors": """\
+#![allow(unused)]
+use drc::shape::*;
+use drc::{Error, ErrorKind, Owned, Result};
+use std::sync::Arc;
+
+struct Unit;
+
+impl ShapeVirtuals for Unit {
+    fn area(&self, _: &ShapeBase<'_>) -> Result<f64> {
+        Ok(1.0)
+    }
+}
+
+fn main() -> drc::Result<()> {
+""",
     "inherit": """\
 #![allow(unused)]
 use inh::shape::{Named, Shape};
@@ -478,6 +494,71 @@ REFUSED_CALLBACKS = [
 ]
 
 
+REFUSED_DIRECTORS = [
+    pytest.param(
+        "struct Nothing; impl ShapeVirtuals for Nothing {} Shape::derive_void(Nothing)?;",
+        "struct Nothing; impl ShapeVirtuals for Nothing { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(2.0) } } "
+        "Shape::derive_void(Nothing)?;",
+        "E0046",
+        id="a-pure-virtual-method-has-to-be-implemented",
+    ),
+    pytest.param(
+        "struct Local(std::rc::Rc<i32>); impl ShapeVirtuals for Local { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Local(Arc<i32>); impl ShapeVirtuals for Local { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-send-and-sync",
+    ),
+    pytest.param(
+        "let number = 5; struct Borrow<'a>(&'a i32); impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } } "
+        "Shape::derive_void(Borrow(&number))?;",
+        "static NUMBER: i32 = 5; struct Borrow<'a>(&'a i32); "
+        "impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } } "
+        "Shape::derive_void(Borrow(&NUMBER))?;",
+        "E0597",
+        id="the-value-does-not-borrow-what-it-captures",
+    ),
+    pytest.param(
+        "struct Keeps(std::sync::Mutex<Option<&'static Shape>>); "
+        "impl ShapeVirtuals for Keeps { fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "*self.0.lock().unwrap() = Some(base.object()); Ok(1.0) } }",
+        "struct Keeps(std::sync::Mutex<Option<i32>>); "
+        "impl ShapeVirtuals for Keeps { fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "*self.0.lock().unwrap() = Some(base.object().sides()?); Ok(1.0) } }",
+        "E0521",
+        id="the-object-of-an-override-lives-for-the-call",
+    ),
+    pytest.param(
+        "struct Wrong; impl ShapeVirtuals for Wrong { "
+        "fn area(&self, _: &ShapeBase<'_>) -> f64 { 1.0 } }",
+        "struct Wrong; impl ShapeVirtuals for Wrong { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0053",
+        id="an-override-returns-a-result",
+    ),
+    pytest.param(
+        "struct Round; impl CircleVirtuals for Round {} Shape::derive_void(Round)?;",
+        "Shape::derive_void(Unit)?;",
+        "E0277",
+        id="the-trait-is-the-one-of-the-class",
+    ),
+    pytest.param(
+        "struct Sends; impl ShapeVirtuals for Sends { "
+        "fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "std::thread::spawn(move || base.object().sides()).join().unwrap(); Ok(1.0) } }",
+        "struct Sends; impl ShapeVirtuals for Sends { "
+        "fn area(&self, base: &ShapeBase<'_>) -> Result<f64> { "
+        "std::thread::scope(|scope| scope.spawn(|| 1).join().unwrap()); Ok(1.0) } }",
+        "E0277",
+        id="the-object-of-an-override-stays-on-its-thread",
+    ),
+]
+
+
 def _program(case: Case, body: str) -> str:
     return PRELUDES[case.name] + "    " + body + "\n    Ok(())\n}\n"
 
@@ -512,6 +593,7 @@ def crates(
         *_for("containers", REFUSED_CONTAINERS),
         *_for("callbacks", REFUSED_CALLBACKS),
         *_for("spans", REFUSED_SPANS),
+        *_for("directors", REFUSED_DIRECTORS),
     ],
 )
 def test_the_compiler_refuses_it(
@@ -557,6 +639,106 @@ fn main() -> calc::Result<()> {
     assert_eq!(calc::calc::a(7, 3)?, 73);
     assert_eq!(calc::calc::b(7, 3)?, 73);
     assert_eq!(calc::calc::c("ab", "cd")?, "abcd");
+    println!("round trip OK");
+    Ok(())
+}
+"""
+    executable = runner_rust.build_program(case, library, output, "names", program)
+    completed = subprocess.run(
+        [str(executable)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=runner_rust.environment(case, output, library),
+        timeout=600,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "round trip OK" in completed.stdout
+
+
+def test_the_names_of_a_director_do_not_clash_with_the_ones_of_the_header(
+    toolchain: Toolchain, tmp_path: Path
+) -> None:
+    """The trait and the object of the overrides get names that no class of the header has, and
+    a virtual method that is called like what the bindings add (``object``, ``derive``), like a
+    keyword (``move``) or like the locals of the generated bodies is still a method."""
+    case = adhoc_case(
+        tmp_path / "case",
+        "hos",
+        "#include <string>\nnamespace hos {\n"
+        "class Base {\npublic:\n    Base();\n    virtual ~Base();\n"
+        "    virtual int object() const;\n"
+        "    virtual int derive() const;\n"
+        "    virtual int overrides(int base, int overrides, int data, int out, int held, "
+        "int value) const;\n"
+        "    virtual int move(int type, int match) const;\n"
+        "    virtual std::string fn(const std::string& self_) const;\n"
+        "    int call_object() const;\n    int call_derive() const;\n"
+        "    int call_overrides() const;\n    int call_move() const;\n"
+        "    std::string call_fn() const;\n};\n"
+        "class BaseVirtuals { public: int x() const; };\n"
+        "class BaseBase { public: int y() const; };\n}\n",
+        "namespace hos {\n"
+        "Base::Base() {}\nBase::~Base() {}\n"
+        "int Base::object() const { return 1; }\n"
+        "int Base::derive() const { return 2; }\n"
+        "int Base::overrides(int base, int overrides, int data, int out, int held, int value) "
+        "const { return base + overrides + data + out + held + value; }\n"
+        "int Base::move(int type, int match) const { return type * 10 + match; }\n"
+        "std::string Base::fn(const std::string& self_) const { return self_; }\n"
+        "int Base::call_object() const { return object(); }\n"
+        "int Base::call_derive() const { return derive(); }\n"
+        "int Base::call_overrides() const { return overrides(1, 2, 3, 4, 5, 6); }\n"
+        "int Base::call_move() const { return move(7, 8); }\n"
+        'std::string Base::call_fn() const { return fn("x"); }\n'
+        "int BaseVirtuals::x() const { return 3; }\nint BaseBase::y() const { return 4; }\n}\n",
+        annotations='directors = ["hos_Base"]\n',
+    )
+    library, output = build(case, toolchain, tmp_path / "build")
+    program = """\
+use hos::hos::{Base, BaseBase_, BaseVirtuals_};
+
+struct Mine;
+
+impl BaseVirtuals_ for Mine {
+    fn object(&self, base: &BaseBase_<'_>) -> hos::Result<i32> {
+        Ok(base.object().call_derive()? + 10)
+    }
+
+    fn derive(&self, base: &BaseBase_<'_>) -> hos::Result<i32> {
+        Ok(base.derive()? + 20)
+    }
+
+    fn overrides(
+        &self,
+        base_: &BaseBase_<'_>,
+        base: i32,
+        overrides: i32,
+        data: i32,
+        out: i32,
+        held: i32,
+        value: i32,
+    ) -> hos::Result<i32> {
+        Ok(base_.overrides(base, overrides, data, out, held, value)? * 2)
+    }
+
+    fn move_(&self, base: &BaseBase_<'_>, r#type: i32, r#match: i32) -> hos::Result<i32> {
+        Ok(base.move_(r#match, r#type)?)
+    }
+
+    fn fn_(&self, base: &BaseBase_<'_>, self_: &str) -> hos::Result<String> {
+        Ok(format!("{}!", base.fn_(self_)?))
+    }
+}
+
+fn main() -> hos::Result<()> {
+    let base = Base::derive(Mine)?;
+    assert_eq!(base.call_object()?, 32);
+    assert_eq!(base.call_derive()?, 22);
+    assert_eq!(base.call_overrides()?, 42);
+    assert_eq!(base.call_move()?, 87);
+    assert_eq!(base.call_fn()?, "x!");
+    assert_eq!(hos::hos::BaseVirtuals::new()?.x()?, 3);
     println!("round trip OK");
     Ok(())
 }

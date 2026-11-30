@@ -232,6 +232,10 @@ impl ShapeVirtuals for Failing {
 
     fn name(&self, _: &ShapeBase<'_>) -> Result<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.panic {
+            // Only `area` panics (describe() runs the two in the order that the compiler picks).
+            return Ok("n".to_string());
+        }
         Err(Error::new(ErrorKind::Exception, "no name"))
     }
 }
@@ -249,6 +253,20 @@ impl ShapeVirtuals for Nested {
     fn name(&self, base: &ShapeBase<'_>) -> Result<String> {
         base.object().area()?;
         Ok("unreachable".to_string())
+    }
+}
+
+/// An override that passes a NULL on to the implementation of the class, which does not take one:
+/// the base call fails, and the override gives that error back.
+struct NullMark;
+
+impl ShapeVirtuals for NullMark {
+    fn area(&self, _: &ShapeBase<'_>) -> Result<f64> {
+        Ok(1.0)
+    }
+
+    fn name(&self, base: &ShapeBase<'_>) -> Result<String> {
+        base.greet("a", "b", None)
     }
 }
 
@@ -426,10 +444,15 @@ fn main() -> Result<()> {
         check(error.message() == "inner", "the error of the inner call");
     }
     {
+        let shape = Shape::derive_void(NullMark)?;
+        let error = shape.describe().expect_err("a NULL that the base call does not take");
+        check(error.kind() == ErrorKind::NullArgument, "the base call refuses a NULL");
+    }
+    {
         // A panic of an override is raised again by the call, once C++ has returned.
         let failing = Shape::derive_void(Failing { panic: true, calls: Arc::clone(&calls) })?;
         let payload = catch_unwind(AssertUnwindSafe(|| failing.describe())).expect_err("panic");
-        check(message(&*payload) == "no area" || message(&*payload).is_empty(), "the panic");
+        check(message(&*payload) == "no area", "the panic");
         // And the object is fine: it can be used again, and dropped.
         check(failing.fixed()? == 7, "after the panic");
     }
