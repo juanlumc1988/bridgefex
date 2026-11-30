@@ -123,6 +123,18 @@ def eligible(cls: ClassPlan) -> bool:
     )
 
 
+def overridable(cls: ClassPlan) -> bool:
+    """True if Rust gets a trait for the class: it can derive from it, and has a virtual method
+    to override (the others keep the implementation of the class, and a director of them would be
+    the class itself)."""
+    director = cls.director
+    return (
+        director is not None
+        and eligible(cls)
+        and any(supported(entry) for entry in director.entries)
+    )
+
+
 def vtable_fields(cls: ClassPlan) -> dict[str, str]:
     """The member of the Rust vtable of every virtual method of the director, by the field of the
     C one (unique, and not a keyword): the vtable that ``native.rs`` declares has them all, whether
@@ -141,9 +153,11 @@ def build(cls: ClassPlan, taken: set[str]) -> DirectorNames | None:
     """The names of the director of a class, or None if Rust cannot derive from it. ``taken`` is
     what the module of the header defines already (the names it adds are added to it)."""
     director = cls.director
-    if director is None or not eligible(cls):
+    if director is None or not overridable(cls):
         return None
-    name = type_name(cls.model.name)
+    # A class called `None` is `None_` (the name of a type must not be that of a value of the
+    # prelude), which would not be camel case with a suffix.
+    name = type_name(cls.model.name).rstrip("_")
     trait = unique_name(f"{name}Virtuals", frozenset(taken))
     taken.add(trait)
     base = unique_name(f"{name}Base", frozenset(taken))

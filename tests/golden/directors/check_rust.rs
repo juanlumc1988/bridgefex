@@ -489,6 +489,14 @@ fn main() -> Result<()> {
         let calls = Arc::new(AtomicUsize::new(0));
         other.put(Shape::derive_void(Failing { panic: false, calls })?)?;
         check(other.describe_on_thread()? == ": 0 units", "the failure on that thread is lost");
+        // A panic cannot unwind out of the thread of C++ either: it is caught, and dropped.
+        let mut panicking = Holder::new()?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        panicking.put(Shape::derive_void(Failing { panic: true, calls })?)?;
+        check(
+            panicking.describe_on_thread()? == "n: 0 units",
+            "the panic on that thread is lost",
+        );
     }
     check(alive() == 0, "closed");
 

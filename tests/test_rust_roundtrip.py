@@ -512,6 +512,30 @@ REFUSED_DIRECTORS = [
         id="the-value-is-send-and-sync",
     ),
     pytest.param(
+        "struct Shared(std::cell::Cell<i32>); impl ShapeVirtuals for Shared { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Shared(std::sync::atomic::AtomicI32); impl ShapeVirtuals for Shared { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-sync-so-that-two-threads-can-run-it",
+    ),
+    pytest.param(
+        "struct Locked(std::sync::MutexGuard<'static, ()>); impl ShapeVirtuals for Locked { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Locked(std::sync::Mutex<()>); impl ShapeVirtuals for Locked { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0277",
+        id="the-value-is-send-so-that-any-thread-can-drop-it",
+    ),
+    pytest.param(
+        "struct Borrow<'a>(&'a i32); impl<'a> ShapeVirtuals for Borrow<'a> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "struct Borrow<'a>(&'a i32); impl ShapeVirtuals for Borrow<'static> { "
+        "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } }",
+        "E0478",
+        id="the-trait-does-not-take-a-value-that-borrows",
+    ),
+    pytest.param(
         "let number = 5; struct Borrow<'a>(&'a i32); impl ShapeVirtuals for Borrow<'static> { "
         "fn area(&self, _: &ShapeBase<'_>) -> Result<f64> { Ok(1.0) } } "
         "Shape::derive_void(Borrow(&number))?;",
@@ -762,6 +786,7 @@ FAILURES_HEADER = """\
 #include <string>
 #include <string_view>
 namespace fl {
+enum Level { Low, High };
 class Item { public: Item(); ~Item(); static int alive(); };
 class Base {
 public:
@@ -775,6 +800,8 @@ public:
     virtual int second(int x) const;
     virtual int take(std::unique_ptr<Item> item) const;
     virtual int text(const char* c, std::string_view v) const;
+    virtual Level level() const;
+    int call_level() const;
     std::unique_ptr<Item> make() const;
     int run() const;
     int call_f() const;
@@ -821,6 +848,8 @@ int Base::run() const {
     if (value == 0) { throw std::runtime_error("C++ says the value is 0"); }
     return value;
 }
+Level Base::level() const { return Low; }
+int Base::call_level() const { return level(); }
 int Base::call_f() const { return f(); }
 int Base::call_first(int x) const { return first(x); }
 int Base::call_both(int x) const { int a = first(x); int b = second(x); return a + b; }
@@ -956,6 +985,15 @@ impl BaseVirtuals for Texts {
     }
 }
 
+/// Gives a value of an enum that its C++ type cannot hold.
+struct Wrong;
+
+impl BaseVirtuals for Wrong {
+    fn level(&self, _: &BaseBase<'_>) -> fl::Result<Level> {
+        Ok(Level(7))
+    }
+}
+
 fn deep(n: u32) -> i32 {
     let big = [n as u8; 2048];
     if n == 0 {
@@ -1012,6 +1050,10 @@ fn main() -> fl::Result<()> {
 
     // NULL and empty texts.
     assert_eq!(Base::derive_void(Texts)?.call_text()?, 1);
+
+    // A value that the enum of C++ cannot hold is an error of the override, not a value for C++.
+    let wrong = said(Base::derive_void(Wrong)?.call_level());
+    assert!(wrong.contains("an override returned 7"), "{wrong}");
 
     println!("round trip OK");
     Ok(())

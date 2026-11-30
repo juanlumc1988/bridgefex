@@ -1195,3 +1195,38 @@ public:
     assert "pub fn derive<T: BaseVirtuals>(overrides: T)" in api
     assert "pub fn derive_(&self)" in api
     assert "pub fn object_(&self)" in api  # the base call: `object` is the object itself
+
+
+def test_a_class_called_like_a_value_of_the_prelude_gets_names_that_are_camel_case(
+    tmp_path: Path, cargo: None
+) -> None:
+    """``None`` is ``None_`` for a type, and ``None_Virtuals`` is not camel case (a warning, so an
+    error of the crate)."""
+    code = """
+class None {
+public:
+    None();
+    virtual ~None();
+    virtual int v() const;
+};
+"""
+    api = source(generate_directors(tmp_path, code, 'directors = ["bind_None"]\n', verify=True))
+    assert "pub trait NoneVirtuals:" in api
+    assert "pub struct NoneBase<'a>" in api
+
+
+def test_derive_is_reserved_only_for_the_class_that_has_it(tmp_path: Path) -> None:
+    code = """
+class Pen {
+public:
+    Pen();
+    virtual ~Pen();
+    virtual void note(const char* text);
+    int derive() const;
+};
+"""
+    annotations = 'directors = ["bind_Pen"]\n[bind_Pen_note]\ntext = "retain"\n'
+    api = source(generate_directors(tmp_path, code, annotations))
+    # Nothing that Rust can override: no `derive`, so the method keeps its name.
+    assert "pub fn derive(&self)" in api
+    assert "derive_" not in api

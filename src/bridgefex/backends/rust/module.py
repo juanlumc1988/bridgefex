@@ -263,7 +263,7 @@ def generated_names(cls: ClassPlan) -> frozenset[str]:
     a method of the header cannot have these names, or it would hide them (or be hidden)."""
     views = {view.c_type for view in cls.views}
     names: set[str] = set()
-    if cls.director is not None and directors.eligible(cls):
+    if cls.director is not None and directors.overridable(cls):
         count = len(cls.director.constructors)
         names.update(callable_name(ctor, count) for ctor in cls.director.constructors)
     for position, base in enumerate(cls.bases):
