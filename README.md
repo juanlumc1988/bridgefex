@@ -20,6 +20,8 @@ There is no runtime library to ship. The generated sources are compiled into the
 
 > **Status: prototype.** The supported subset of C++ is small, and it is documented below. Anything outside it is rejected with a clear error, never translated incorrectly.
 
+There is a **PDF manual**, [`docs/bridgefex-manual.pdf`](docs/bridgefex-manual.pdf): a quick start that goes from a C++ header to a running program in Python, C#, Java and Rust, a tour of the generated code of each language, configuration templates (CMake, `.csproj`, `Cargo.toml`, the annotations file) and the messages of what goes wrong, all of it with the output of the real commands.
+
 ## Example
 
 Input, `counter.h`:
@@ -503,6 +505,7 @@ ruff check . && ruff format --check . && mypy
 - **Golden tests** compare the generated files with `tests/golden/<case>/expected` byte by byte.
 - **Round-trip tests** build each case into a shared library with its `impl/` sources. They then run `check_c.c`, `check_python.py`, `check_csharp.cs`, `check_jvm.java` and `check_rust.rs` (the last two built with the generated project, as a user's program would be) against it, and check that only the C API functions are exported. Some also run the Python bindings under AddressSanitizer (GCC on Linux), for example with signals arriving during C calls.
 - **Standard tests** compile the generated code in every supported language standard.
+- **The PDF manual** is built by `python scripts/build_manual.py` (it needs what the bindings need, plus pandoc and node with playwright): it runs the tool and the example of `docs/manual/example` in every language, and writes the real output of each command into `docs/bridgefex-manual.pdf`. Rebuild it when the output of the tool or the README change; `tests/test_manual.py` checks the example and the links.
 - **Conformance tests** (`tests/test_conformance.py`): `tests/golden/<case>/scenarios.toml` tells, in terms of the C++ API and not of any language, what the bindings must do (create objects, call, expect a result or a kind of failure). Each backend has a runner that plays the scenarios against the library built from the case; a backend without a runner fails the build. What a language does beyond that is tested in the `check_<language>` program of the case.
 - **Architecture tests** (`tests/test_architecture.py`) read the source to keep the layers apart: the plan and the templates of the C layer know no language, and a backend only reads the plan. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for how the code is split and how to add a language.
 - **Generation tests** (`tests/test_generate.py`) feed adversarial headers through the whole pipeline: each must be rejected with a clear error or translated correctly.

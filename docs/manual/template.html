@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="$lang$">
+<head>
+<meta charset="utf-8">
+<title>$title$ - $subtitle$</title>
+$for(css)$
+<link rel="stylesheet" href="$css$">
+$endfor$
+$if(highlighting-css)$
+<style>
+$highlighting-css$
+</style>
+$endif$
+</head>
+<body>
+<section class="cover">
+  <div class="cover-mark">C++ &#9656; C &#9656; every language</div>
+  <h1 class="cover-title">$title$</h1>
+  <p class="cover-subtitle">$subtitle$</p>
+  <p class="cover-lead">Generate a pure C API from C++ headers, and ready-to-use bindings for
+  Python, C#, Java and Rust.</p>
+  <p class="cover-version">Version $version$</p>
+  <p class="cover-link">github.com/juanlumc1988/bridgefex &middot; Apache License 2.0</p>
+</section>
+<nav id="TOC" role="doc-toc">
+<h2 class="toc-title">Contents</h2>
+$table-of-contents$
+</nav>
+<main>
+$body$
+</main>
+</body>
+</html>

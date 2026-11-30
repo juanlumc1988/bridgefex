@@ -1,0 +1,2 @@
+# Item has a virtual method that other languages may override.
+directors = ["shop_Item"]

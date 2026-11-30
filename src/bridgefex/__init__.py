@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """bridgefex: generate a pure C API from C++ headers, plus bindings for other languages."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 from .api import Options, Result, generate
 from .errors import (

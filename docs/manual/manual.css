@@ -1,0 +1,112 @@
+@page { size: A4; }
+
+:root {
+  --ink: #1d2433;
+  --muted: #5b6475;
+  --rule: #d5d9e0;
+  --accent: #1f4e8c;
+  --code-bg: #f5f6f8;
+  --note-bg: #eef4fb;
+  --note-rule: #1f4e8c;
+}
+
+html { font-size: 10pt; }
+
+body {
+  font-family: "Inter", "DejaVu Sans", Arial, sans-serif;
+  color: var(--ink);
+  line-height: 1.5;
+  margin: 0;
+}
+
+/* Cover ------------------------------------------------------------------------------------ */
+.cover {
+  min-height: 250mm;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  page-break-after: always;
+  border-left: 6mm solid var(--accent);
+  padding-left: 14mm;
+}
+.cover-mark { font-family: "DejaVu Sans Mono", monospace; color: var(--accent); font-size: 11pt; letter-spacing: 0.04em; }
+.cover-title { font-size: 54pt; margin: 6mm 0 0 0; letter-spacing: -0.02em; border: none; page-break-before: avoid; }
+.cover-subtitle { font-size: 22pt; color: var(--muted); margin: 0 0 14mm 0; }
+.cover-lead { font-size: 13pt; max-width: 120mm; }
+.cover-version, .cover-link { color: var(--muted); font-size: 10pt; margin: 2mm 0; }
+
+/* Contents --------------------------------------------------------------------------------- */
+#TOC { page-break-after: always; }
+.toc-title { font-size: 20pt; border: none; margin-bottom: 6mm; }
+#TOC ul { list-style: none; padding-left: 0; margin: 0; }
+#TOC ul ul { padding-left: 6mm; }
+#TOC li { margin: 1.2mm 0; }
+#TOC > ul > li { margin-top: 3mm; font-weight: 600; }
+#TOC > ul > li > ul > li { font-weight: 400; }
+#TOC a { color: var(--ink); text-decoration: none; }
+
+/* Headings --------------------------------------------------------------------------------- */
+h1, h2, h3, h4 { line-height: 1.25; color: var(--ink); }
+main > h1, main > section > h1 {
+  font-size: 24pt;
+  border-bottom: 2px solid var(--accent);
+  padding-bottom: 3mm;
+  margin: 0 0 8mm 0;
+  page-break-before: always;
+}
+h2 { font-size: 14.5pt; margin: 9mm 0 3mm 0; color: var(--accent); page-break-after: avoid; }
+h3 { font-size: 11.5pt; margin: 6mm 0 2mm 0; page-break-after: avoid; }
+h4 { font-size: 10pt; margin: 4mm 0 1mm 0; page-break-after: avoid; }
+.header-section-number { color: var(--muted); font-weight: 400; margin-right: 2mm; }
+
+/* Text ------------------------------------------------------------------------------------- */
+p { margin: 0 0 3mm 0; orphans: 3; widows: 3; }
+ul, ol { margin: 0 0 3mm 0; padding-left: 6mm; }
+li { margin: 0 0 1.5mm 0; }
+a { color: var(--accent); text-decoration: none; }
+blockquote {
+  margin: 4mm 0;
+  padding: 2mm 4mm;
+  background: var(--note-bg);
+  border-left: 1.2mm solid var(--note-rule);
+  page-break-inside: avoid;
+}
+blockquote p:last-child { margin-bottom: 0; }
+
+/* Code ------------------------------------------------------------------------------------- */
+code {
+  font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 0.86em;
+  background: var(--code-bg);
+  padding: 0.1em 0.3em;
+  border-radius: 2px;
+}
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 2.5mm 3.5mm;
+  margin: 0 0 4mm 0;
+  font-size: 7.6pt;
+  line-height: 1.38;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+pre code { background: none; padding: 0; font-size: inherit; border-radius: 0; }
+pre.console { border-left: 1.2mm solid #2b7a4b; }
+pre.file { border-left: 1.2mm solid var(--accent); }
+
+/* Tables ----------------------------------------------------------------------------------- */
+table { width: 100%; border-collapse: collapse; margin: 0 0 4mm 0; font-size: 8.6pt; }
+th { text-align: left; background: #eceff4; }
+th, td { border: 1px solid var(--rule); padding: 1.4mm 2.2mm; vertical-align: top; }
+tr { page-break-inside: avoid; }
+td code, th code { font-size: 0.9em; }
+
+/* The pipeline ----------------------------------------------------------------------------- */
+.pipeline { display: flex; align-items: center; gap: 2mm; margin: 4mm 0 6mm 0; flex-wrap: wrap; }
+.pipeline .box { border: 1.5px solid var(--accent); border-radius: 3px; padding: 2mm 3mm; font-size: 8.6pt; background: #fff; }
+.pipeline .box b { display: block; color: var(--accent); }
+.pipeline .arrow { color: var(--accent); font-size: 14pt; }
+.pipeline .langs { display: flex; flex-direction: column; gap: 1mm; }
+.pipeline .langs .box { padding: 0.8mm 3mm; }

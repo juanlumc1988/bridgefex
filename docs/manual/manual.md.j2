@@ -1,0 +1,464 @@
+# Introduction {#introduction}
+
+bridgefex reads your C++ headers and writes two things: a **C layer** that wraps your classes and
+functions behind `extern "C"`, and **bindings** that call that layer from Python, C#, Java or Rust.
+No C++ type and no C++ exception crosses the boundary: a class becomes an opaque handle, a
+`std::string` a pointer and a size, an exception a status code and a message that the bindings turn
+back into the exception of their language.
+
+<div class="pipeline">
+<div class="box"><b>C++ headers</b>your library</div><div class="arrow">&#9656;</div>
+<div class="box"><b>libclang</b>parse</div><div class="arrow">&#9656;</div>
+<div class="box"><b>plan</b>one model</div><div class="arrow">&#9656;</div>
+<div class="box"><b>C layer</b>extern "C"</div><div class="arrow">&#9656;</div>
+<div class="langs">
+<div class="box">Python (ctypes)</div><div class="box">C# (P/Invoke)</div>
+<div class="box">Java (FFM or JNI)</div><div class="box">Rust (safe wrappers)</div>
+</div>
+</div>
+
+There is no runtime library to ship. The generated sources are compiled into the same shared library
+as your own code, which makes the tool suitable for embedded and cross-compiled projects: the only
+requirement on the target is a C++ compiler.
+
+## What you get
+
+| For | You get | Loaded by |
+|---|---|---|
+| Every language | A C header and a C++ source for each of your headers, and the runtime of the C layer | Your build (compiled into your library) |
+| Python 3.12+ | A package with a module per header; no compiled extension | `ctypes` |
+| C# (.NET 8) | A project, `Shop.Bindings`, with a namespace per header | P/Invoke |
+| Java 22+ | A Maven project over the foreign function and memory API (`--lang jvm`) | `java.lang.foreign` |
+| Java 8+, Android, 32-bit ARM | The same Java API over JNI, with a C++ glue file (`--lang jni`) | `System.loadLibrary` |
+| Rust 1.70+ | A crate of safe wrappers over `extern "C"` declarations | Linked by `build.rs` |
+
+Classes, constructors, methods, static methods, free functions, enums, value structs, strings,
+`std::vector`, `std::array`, `std::span`, `std::function` callbacks, inheritance, ownership
+annotations and **overriding virtual methods from the other language** are supported in all of them.
+What C++ you can use is listed in the chapter "Supported C++".
+
+> **Status: prototype.** The supported subset of C++ is small and documented. Anything outside it is
+> rejected with a clear message, never translated incorrectly: generation is all-or-nothing.
+
+## How this manual is organised
+
+The first chapters take one small library from header to running program in four languages
+(*Quick start*), then describe the command line, the C layer and the annotations file, which are
+common to every language. Each language then has a chapter: a guided tour of its generated code,
+with the same program as the others, and its complete reference. The last chapters cover platforms,
+the supported subset of C++, and troubleshooting.
+
+> **Every command and every output in this manual is real.** The manual is built by
+> `scripts/build_manual.py`, which generates the bindings of the example library, compiles it, and
+> builds and runs the program of each language; the text below is what those commands printed.
+> The reference parts are the README of the repository, so they say what the tool does today.
+
+# Installation {#installation}
+
+{{ readme("Installation") }}
+
+Check that the tool starts and finds libclang:
+
+```console
+$ {{ command("version") }}
+{{ cap("version") }}
+```
+
+## What each language needs
+
+| To use the bindings of | You need |
+|---|---|
+| Any language | A C++11 (or later) compiler to build the generated sources into your library |
+| Python | Python 3.12 or later |
+| C# | The .NET 8 SDK |
+| Java (`jvm`) | A JDK 22 or later, run with `--enable-native-access=ALL-UNNAMED` |
+| Java (`jni`) | Java 8 or later to run; the headers of a JDK (`jni.h`) to build the glue; a JDK 9 or later makes the generation check the Java sources |
+| Rust | Rust 1.70 or later, on a target with `std` |
+
+When the tool for a language is installed, generating also *builds the generated bindings* in a
+scratch directory before writing anything (`dotnet build`, `javac`, `cargo check`, with warnings as
+errors): you do not receive code that does not compile. `--no-verify` skips those checks.
+
+# Quick start {#quick-start}
+
+This chapter uses a small library, a catalog of items and a basket, written to show what
+bridgefex does with each kind of C++: a value struct, an enum, a class with a virtual method,
+ownership, exceptions, containers and a callback.
+
+## The C++ library
+
+`catalog.h`:
+
+```{.cpp .file}
+{{ file("catalog.h") }}
+```
+
+The implementation, `catalog.cpp`, is ordinary C++ and is not shown here. One more file tells
+bridgefex that other languages may derive from `Item` and override `label()` (a *director*, see the
+C layer chapter):
+
+`annotations.toml`:
+
+```{.toml .file}
+{{ file("annotations.toml") }}
+```
+
+## Generate
+
+One command writes the C layer and the bindings of all the languages:
+
+```console
+$ {{ command("generate") }}
+{{ cap("generate") }}
+```
+
+The output, organised by language:
+
+```console
+$ {{ command("listing") }}
+{{ cap("listing") }}
+```
+
+`out/c` is the C layer: `catalog_c.h` and `catalog_c.cpp` for the one header, and the runtime that
+every module has (`shop_runtime.*`, `shop_types.h`). Each other directory is a language.
+
+## Build the library
+
+The C layer is C++ source: build it into the same shared library as your code.
+
+```console
+$ {{ command("compile") }}
+```
+
+The same with CMake, which is what most projects use (`CMakeLists.txt`):
+
+```{.cmake .file}
+{{ file("CMakeLists.txt") }}
+```
+
+```console
+$ {{ command("cmake") }}
+{{ cap("cmake").split("\n")[-1:] | join("\n") }}
+```
+
+The generated sources define `SHOP_C_API_BUILD`, so the functions are exported. This is the only
+step that is not specific to a language. The Java JNI flavor needs one more file in the library,
+the glue (`out/jni/shop/native/shop_jni.cpp`), which is built the same way; see its chapter.
+
+## The C API that came out
+
+This is `out/c/catalog_c.h`, which is what the bindings call and what any other language with a
+C FFI could call directly:
+
+```{.c .file}
+{{ excerpt("out/c/catalog_c.h", "SHOP_API shop_status shop_Price_init", "SHOP_API shop_status shop_discount") }}
+```
+
+Every class is an opaque handle (`shop_Item`), every function that can fail returns a status and
+writes its result through an `out_` pointer, and the last error message of the thread is
+`shop_last_error()`. A `std::string` is a pointer and a size. A callback is a function pointer, a
+`user_data` pointer and a release function. The whole convention is the next chapter.
+
+## Call it from Python
+
+`main.py` is the complete program of the example. The same program is written in each language in
+the chapters that follow, so that you can compare them.
+
+```{.python .file}
+{{ file("main.py") }}
+```
+
+```console
+$ {{ command("python") }}
+{{ cap("python") }}
+```
+
+What the program shows, which is true of every language:
+
+- **Ownership.** `basket.add(apples)` gives the item to C++ (a `std::unique_ptr<Item>` parameter);
+  `apples` is closed afterwards, and using it is an error instead of a crash. `basket.at(0)` is a
+  *borrowed* reference: it belongs to the basket and stays valid while the basket is alive.
+- **Errors.** The C++ exceptions (`std::logic_error`, `std::invalid_argument`) are exceptions of the
+  language, with the status and the message of the C++ one.
+- **Values.** `Price` is a plain value of the language, `Unit` an enum, strings are strings and a
+  `std::vector<std::string>` is a list.
+- **Callbacks.** A `lambda` is a `std::function<bool(const std::string&)>`.
+- **Overriding.** `Organic` derives from the C++ class and overrides `label()`: when C++ calls
+  `label()` inside `Basket::labels()`, it runs the Python method, and `super().label()` is the C++
+  implementation.
+
+# The command line {#the-command-line}
+
+```console
+$ {{ command("help") }}
+{{ cap("help") }}
+```
+
+{{ readme("Usage") }}
+
+# The generated C API {#the-c-api}
+
+The C layer is the same whichever languages you generate, and a language backend implements its
+conventions, it does not change them. It is documented here because it is what you debug when you
+look under a binding, and because it is a complete C API you can call from any language with a C
+foreign function interface.
+
+{{ readme("The generated C API") }}
+
+# Ownership and the annotations file {#ownership}
+
+{{ readme("Ownership") }}
+
+The example of the quick start needs one line of it, `directors = ["shop_Item"]`.
+
+# The Python bindings {#the-python-bindings}
+
+## A tour
+
+`--lang python` writes a package, `out/python/shop/`, with one module per header
+(`shop.catalog`), the runtime (`_runtime.py`) and the loader. There is nothing to compile: put the
+directory on `PYTHONPATH` (or install it as a package) and tell the package where the library is,
+with `shop.load(path)` or the `SHOP_LIBRARY` environment variable. The program of the quick start
+is the whole tour: a class is a Python class (`with` closes it), a C++ exception is `shop.Error`,
+a value struct is a dataclass, an enum an `IntEnum`.
+
+A virtual method of a class that asked for a director is overridden by defining a method with its
+name in a subclass:
+
+```{.python .file}
+{{ excerpt("main.py", "class Organic", count=8) }}
+```
+
+When the library is not found, or is not the one the bindings were generated for, the first call
+says so (see the troubleshooting chapter).
+
+## Reference
+
+{{ readme("The Python bindings") }}
+
+# The C# bindings {#the-c-bindings}
+
+## A tour
+
+`--lang csharp` writes a .NET 8 project, `out/csharp/Shop/`, that you reference from yours. Its
+assembly is `Shop.Bindings`, its namespaces are `Shop` (the runtime) and `Shop.Catalog` (one per
+header). The project that builds the program of the example:
+
+`app-csharp/App.csproj`:
+
+```{.xml .file}
+{{ file("app-csharp/App.csproj") }}
+```
+
+`app-csharp/Program.cs`:
+
+```{.csharp .file}
+{{ file("app-csharp/Program.cs") }}
+```
+
+```console
+$ {{ command("csharp") }}
+{{ cap("csharp") }}
+```
+
+The library is found through `SHOP_LIBRARY`, or by the usual search of .NET (next to the
+application). Notice the differences with the Python program: methods are in PascalCase, a class is
+`IDisposable` (`using`), a use after `Dispose` is an `ObjectDisposedException`, and the override is
+an ordinary `override` of a `virtual` method.
+
+## Reference
+
+{{ readme("The C# bindings") }}
+
+# The Java bindings {#the-java-bindings}
+
+## A tour
+
+`--lang jvm` writes a Maven project, `out/jvm/shop/`, over the foreign function and memory API of
+**Java 22 or later**: no JNI and no native code of its own. With Maven, `mvn install` puts it in
+your local repository; without it, compile its sources with your program:
+
+```console
+$ {{ command("java_compile") }}
+```
+
+A Maven project depends on it by its coordinates (`shop-bindings`; over JNI, `shop-bindings-jni`):
+
+```{.xml .file}
+<dependency>
+  <groupId>shop</groupId>
+  <artifactId>shop-bindings</artifactId>
+  <version>1.0.0</version>
+</dependency>
+```
+
+`app-java/Main.java`:
+
+```{.java .file}
+{{ file("app-java/Main.java") }}
+```
+
+```console
+$ {{ command("java") }}
+{{ cap("java") }}
+```
+
+Java has no unsigned integers, so some signatures carry `@BridgefexUnsigned` (an index `size_t` is a
+`long`); and `Function<String, Boolean>` is the type of the `std::function<bool(const
+std::string&)>`. The closed object is an `IllegalStateException`, and the C++ exception a
+`BridgefexException` with `statusName()`.
+
+## Reference
+
+{{ readme_main("The Java bindings", "The JNI flavor") }}
+
+# The JNI flavor {#the-jni-flavor}
+
+## A tour
+
+`--lang jni` writes the same Java API, the same packages and the same classes, written for
+**Java 8**: for 32-bit ARM, embedded Linux and Android, where the foreign function API is not there.
+The difference is a C++ glue file that implements the `native` methods and goes into the library:
+
+```console
+$ {{ command("compile_jni") }}
+```
+
+The Java program does not change. It is compiled for Java 8 and run with the property that names
+the library:
+
+```console
+$ {{ command("jni_compile") }}
+$ {{ command("jni") }}
+{{ cap("jni") }}
+```
+
+## Reference
+
+{{ readme_sub("The Java bindings", "The JNI flavor") }}
+
+# The Rust bindings {#the-rust-bindings}
+
+## A tour
+
+`--lang rust` writes a crate, `out/rust/shop/`: `Cargo.toml`, a `build.rs` that links the library of
+the module, the runtime and a module per header. A program depends on it by path:
+
+`app-rust/Cargo.toml`:
+
+```{.toml .file}
+{{ file("app-rust/Cargo.toml") }}
+```
+
+`app-rust/src/main.rs`:
+
+```{.rust .file}
+{{ file("app-rust/src/main.rs") }}
+```
+
+```console
+$ {{ command("rust") }}
+{{ cap("rust") }}
+```
+
+The compiler does what the other languages check at run time. `basket.add(apples)` *moves* the
+item: using `apples` afterwards does not compile. `basket.at(0)?` is a `&Item` that borrows the
+basket, so it cannot outlive it. A callback is a closure that must be `Send + Sync + 'static`,
+because C++ may keep it and call it from any thread. And a class that asked for a director gets a
+trait, `ItemVirtuals`, which a Rust type implements to override the virtual methods: the pure ones
+are required, and the others run the C++ implementation unless the type implements them.
+
+## Reference
+
+{{ readme("The Rust bindings") }}
+
+# Platforms {#platforms}
+
+{{ readme("Platforms") }}
+
+# Supported C++ {#supported-cpp}
+
+{{ readme("Supported C++ (prototype)") }}
+
+# Known limitations {#known-limitations}
+
+{{ readme("Known limitations") }}
+
+# Troubleshooting {#troubleshooting}
+
+Every message below is what the tool printed for the case.
+
+## The header has something that is not supported
+
+Generation is all-or-nothing, and every problem is reported as `file:line:column: message`:
+
+```{.cpp .file}
+{{ file("unsupported.h") }}
+```
+
+```console
+$ {{ command("unsupported") }}
+{{ cap("unsupported") }}
+```
+
+Nothing was written. Change the header (or wrap the construct in a function that uses supported
+types) and run it again.
+
+## A pointer without an owner
+
+C++ does not say who owns a returned `T*`, so the annotations file has to:
+
+```{.cpp .file}
+{{ file("pointers.h") }}
+```
+
+```console
+$ {{ command("pointers") }}
+{{ cap("pointers") }}
+```
+
+## The library is not found
+
+The first call that needs the library loads it. In Python the message says what to set:
+
+```console
+$ {{ command("not_found_python") }}
+Traceback (most recent call last):
+  ...
+{{ cap("not_found_python").split("\n")[-1:] | join("\n") }}
+```
+
+In Java:
+
+```console
+$ {{ command("not_found_java") }}
+{{ cap("not_found_java").split("\n")[:4] | join("\n") }}
+```
+
+## The library is not the one of the bindings
+
+The generated C headers have a fingerprint, which the bindings check when they load the library. A
+library built from another version of the header (here, one with an extra function) is refused
+instead of called with the wrong layout:
+
+```console
+$ {{ command("stale") }}
+Traceback (most recent call last):
+  ...
+{{ cap("stale").split("\n")[-1:] | join("\n") }}
+```
+
+Generate the bindings and the library from the same headers, in the same build.
+
+# Environment variables {#environment}
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `BRIDGEFEX_LIBCLANG` | `bridgefex` | The libclang shared library (the option `--libclang` does the same) |
+| `BRIDGEFEX_SKIP_DOTNET_CHECK=1` | `bridgefex` | Do not build the C# project when generating |
+| `BRIDGEFEX_SKIP_JAVA_CHECK=1` | `bridgefex` | Do not compile the Java sources when generating |
+| `BRIDGEFEX_SKIP_RUST_CHECK=1` | `bridgefex` | Do not check the Rust crate when generating |
+| `<MODULE>_LIBRARY` | Python, C#, Java | The path of the shared library (`SHOP_LIBRARY`) |
+| `<module>.library` (property) | Java | The same, as a system property (`-Dshop.library=...`) |
+| `<MODULE>_LIB_DIR`, `<MODULE>_LIB_KIND` | Rust (`build.rs`) | Where the linker finds the library, and `static` for a static one |
+| `<MODULE>_LIB_CXX` | Rust (`build.rs`) | The C++ runtime to link with a static library |
