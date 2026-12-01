@@ -107,7 +107,7 @@ jobs:
       - name: Build and run the libraries (Windows)
         if: matrix.target == 'windows-x64'
         run: python scripts/build_libraries.py --target windows-x64 --output dist --jni-glue --jni-glue-case callbacks --jni-glue-case directors --check-case directors --check-case directors11
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: libraries-${{ matrix.target }}
           path: dist/*
