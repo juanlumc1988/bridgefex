@@ -63,7 +63,7 @@ jobs:
           python-version: "3.12"
       # The C# bindings are compiled for 32-bit ARM, and the C# checks of the containers, spans and
       # callbacks are published for it (self-contained) and run under QEMU: a few seconds each.
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         if: matrix.target == 'linux-armhf'
         with:
           dotnet-version: "8.0.x"
